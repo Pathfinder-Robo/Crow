@@ -414,28 +414,15 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     case WebSocketReadState::MiniHeader:
                     {
                         mini_header_ = 0;
-                        //asio::async_read(adaptor_.socket(), asio::buffer(&mini_header_, 1),
-                        adaptor_.socket().async_read_some(
-                          asio::buffer(&mini_header_, 2),
-                          [shared_this = this->shared_from_this()](const error_code& ec, std::size_t
-#ifdef CROW_ENABLE_DEBUG
-                                                               bytes_transferred
-#endif
-                          )
-
+                        // The fixed frame prefix may span multiple socket reads.
+                        asio::async_read(
+                          adaptor_.socket(), asio::buffer(&mini_header_, sizeof(mini_header_)),
+                          [shared_this = this->shared_from_this()](const error_code& ec, std::size_t)
                           {
                               shared_this->is_reading = false;
-                              shared_this->mini_header_ = ntohs(shared_this->mini_header_);
-#ifdef CROW_ENABLE_DEBUG
-
-                              if (!ec && bytes_transferred != 2)
-                              {
-                                  throw std::runtime_error("WebSocket:MiniHeader:async_read fail:asio bug?");
-                              }
-#endif
-
                               if (!ec)
                               {
+                                  shared_this->mini_header_ = ntohs(shared_this->mini_header_);
                                   if ((shared_this->mini_header_ & 0x80) == 0x80)
                                       shared_this->has_mask_ = true;
                                   else //if the websocket specification is enforced and the message isn't masked, terminate the connection
