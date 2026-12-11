@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #ifdef __linux__
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -83,13 +84,14 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         {
             virtual void send_binary(std::string msg) = 0;
             virtual void send_text(std::string msg) = 0;
+            virtual void send_heartbeat_text(std::string msg) { send_text(std::move(msg)); }
             virtual void send_ping(std::string msg) = 0;
             virtual void send_pong(std::string msg) = 0;
             virtual void close(std::string const& msg = "quit", uint16_t status_code = CloseStatusCode::NormalClosure) = 0;
             virtual std::string get_remote_ip() = 0;
             virtual std::string get_subprotocol() const = 0;
             virtual int get_native_handle() { return -1; }
-            using DiagnosticCallback = std::function<void(const std::string&,size_t,double,const std::string&)>;
+            using DiagnosticCallback = std::function<void(const std::string&, size_t, double, const std::string&, bool heartbeat_only)>;
             virtual void set_diagnostic_callback(DiagnosticCallback) {}
             virtual ~connection() = default;
 
@@ -246,7 +248,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             /// Usually invoked to check if the other point is still online.
             void send_ping(std::string msg) override
             {
-                send_data(0x9, std::move(msg));
+                send_data(0x9, std::move(msg), true);
             }
 
             /// Send a "Pong" message.
@@ -255,7 +257,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             /// Usually automatically invoked as a response to a "Ping" message.
             void send_pong(std::string msg) override
             {
-                send_data(0xA, std::move(msg));
+                send_data(0xA, std::move(msg), true);
             }
 
             /// Send a binary encoded message.
@@ -270,6 +272,11 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             void send_text(std::string msg) override
             {
                 send_data(0x1, std::move(msg));
+            }
+
+            void send_heartbeat_text(std::string msg) override
+            {
+                send_data(0x1, std::move(msg), true);
             }
 
             /// Send a close signal.
@@ -293,6 +300,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     shared_this->write_buffers_.emplace_back(std::move(header));
                     shared_this->write_buffers_.emplace_back(std::string(status_buf, 2));
                     shared_this->write_buffers_.emplace_back(msg);
+                    shared_this->write_has_non_heartbeat_ = true;
                     shared_this->do_write();
                 });
             }
@@ -384,6 +392,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     write_buffers_.emplace_back(crlf);
                 }
                 write_buffers_.emplace_back(crlf);
+                write_has_non_heartbeat_ = true;
                 do_write();
                 if (open_handler_)
                     open_handler_(*this);
@@ -729,13 +738,13 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     break;
                     case 0x9: // Ping
                     {
-                        if(diagnostic_callback_)diagnostic_callback_("native_ping",fragment_.size(),0,"");
+                        if(diagnostic_callback_)diagnostic_callback_("native_ping",fragment_.size(),0,"",false);
                         send_pong(fragment_);
                     }
                     break;
                     case 0xA: // Pong
                     {
-                        if(diagnostic_callback_)diagnostic_callback_("native_pong",fragment_.size(),0,"");
+                        if(diagnostic_callback_)diagnostic_callback_("native_pong",fragment_.size(),0,"",false);
                         pong_received_ = true;
                     }
                     break;
@@ -755,6 +764,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     if (write_buffers_.empty()) return;
 
                     sending_buffers_.swap(write_buffers_);
+                    // The next batch can start accumulating while this write is in flight.
+                    const bool heartbeat_only = !std::exchange(write_has_non_heartbeat_, false);
                     std::vector<asio::const_buffer> buffers;
                     buffers.reserve(sending_buffers_.size());
                     for (auto &s: sending_buffers_)
@@ -765,13 +776,13 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     const auto write_start=std::chrono::steady_clock::now();
                     asio::async_write(
                         adaptor_.socket(), buffers,
-                        [shared_this = this->shared_from_this(), watch,write_start](const error_code &ec, std::size_t bytes_transferred) {
+                        [shared_this = this->shared_from_this(), watch, write_start, heartbeat_only](const error_code &ec, std::size_t bytes_transferred) {
                             auto anchor = watch.lock();
                             if (anchor == nullptr)
                                 return;
 
                             if(shared_this->diagnostic_callback_)shared_this->diagnostic_callback_(ec?"socket_error":"socket_write_complete",bytes_transferred,
-                                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-write_start).count(),ec?ec.message():"");
+                                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-write_start).count(),ec?ec.message():"",heartbeat_only);
                             if (!ec && !shared_this->close_connection_)
                             {
                                 shared_this->sending_buffers_.clear();
@@ -812,6 +823,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 std::string payload;
                 Connection* self;
                 int opcode;
+                bool is_heartbeat;
 
                 void operator()()
                 {
@@ -824,15 +836,17 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 auto header = build_header(s->opcode, s->payload.size());
                 write_buffers_.emplace_back(std::move(header));
                 write_buffers_.emplace_back(std::move(s->payload));
+                write_has_non_heartbeat_ |= !s->is_heartbeat;
                 do_write();
             }
 
-            void send_data(int opcode, std::string&& msg)
+            void send_data(int opcode, std::string&& msg, bool is_heartbeat = false)
             {
                 SendMessageType event_arg{
                   std::move(msg),
                   this,
-                  opcode};
+                  opcode,
+                  is_heartbeat};
 
                 post(std::move(event_arg));
             }
@@ -860,6 +874,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             std::vector<std::string> sending_buffers_;
             std::vector<std::string> write_buffers_;
+            bool write_has_non_heartbeat_{false};
 
             std::array<char, 4096> buffer_;
             bool is_binary_;
