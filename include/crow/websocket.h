@@ -7,6 +7,7 @@
 #pragma once
 #include <array>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -84,6 +85,9 @@ namespace crow // NOTE: Already documented in "crow/app.h"
         {
             virtual void send_binary(std::string msg) = 0;
             virtual void send_text(std::string msg) = 0;
+            virtual void send_bulk_text(std::string msg) { send_text(std::move(msg)); }
+            // Configure Linux socket priority and IP class selectors from the open handler.
+            virtual void set_write_priorities(int /*normal*/, int /*bulk*/) {}
             virtual void send_heartbeat_text(std::string msg) { send_text(std::move(msg)); }
             virtual void send_ping(std::string msg) = 0;
             virtual void send_pong(std::string msg) = 0;
@@ -279,6 +283,22 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 send_data(0x1, std::move(msg), true);
             }
 
+            void send_bulk_text(std::string msg) override
+            {
+                post([this, msg = std::move(msg)]() mutable {
+                    if (has_sent_close_ || close_connection_) return;
+                    bulk_messages_.emplace_back(std::move(msg));
+                    do_write();
+                });
+            }
+
+            void set_write_priorities(int normal, int bulk) override
+            {
+                normal_priority_ = normal;
+                bulk_priority_ = bulk;
+                apply_write_priority(normal);
+            }
+
             /// Send a close signal.
 
             ///
@@ -286,6 +306,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             void close(std::string const& msg, uint16_t status_code) override
             {
                 dispatch([shared_this = this->shared_from_this(), msg, status_code]() mutable {
+                    if (shared_this->has_sent_close_) return;
                     shared_this->has_sent_close_ = true;
                     if (shared_this->has_recv_close_ && !shared_this->is_close_handler_called_)
                     {
@@ -297,10 +318,9 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                     char status_buf[2];
                     *(uint16_t*)(status_buf) = htons(status_code);
 
-                    shared_this->write_buffers_.emplace_back(std::move(header));
-                    shared_this->write_buffers_.emplace_back(std::string(status_buf, 2));
-                    shared_this->write_buffers_.emplace_back(msg);
-                    shared_this->write_has_non_heartbeat_ = true;
+                    shared_this->close_frame_ = std::move(header);
+                    shared_this->close_frame_.append(status_buf, 2);
+                    shared_this->close_frame_ += msg;
                     shared_this->do_write();
                 });
             }
@@ -754,6 +774,29 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                 return true;
             }
 
+            void apply_write_priority(int priority)
+            {
+#ifdef __linux__
+                if (priority < 0 || priority > 7 || priority == active_priority_) return;
+                const int fd = get_native_handle();
+                if (fd < 0) return;
+                // Linux IP_TOS may reset sk_priority, so always apply SO_PRIORITY last.
+                const int tos = priority << 5;
+                const int tos_result = ::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+                const int priority_result = ::setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &priority, sizeof(priority));
+                if (tos_result || priority_result)
+                {
+                    active_priority_ = -1;
+                    CROW_LOG_WARNING << "WebSocket QoS failed fd=" << fd << " priority=" << priority
+                                     << " IP_TOS=" << tos_result << " SO_PRIORITY=" << priority_result;
+                    return;
+                }
+                active_priority_ = priority;
+#else
+                (void)priority;
+#endif
+            }
+
             /// Send the buffers' data through the socket.
 
             ///
@@ -761,11 +804,27 @@ namespace crow // NOTE: Already documented in "crow/app.h"
             void do_write()
             {
                 if (sending_buffers_.empty()) {
-                    if (write_buffers_.empty()) return;
-
-                    sending_buffers_.swap(write_buffers_);
-                    // The next batch can start accumulating while this write is in flight.
-                    const bool heartbeat_only = !std::exchange(write_has_non_heartbeat_, false);
+                    // Only switch the socket class between complete async writes.
+                    // Let control frames run between individual bulk messages.
+                    bool heartbeat_only = false;
+                    const bool bulk = write_buffers_.empty() && !bulk_messages_.empty();
+                    if (!write_buffers_.empty())
+                    {
+                        sending_buffers_.swap(write_buffers_);
+                        heartbeat_only = !std::exchange(write_has_non_heartbeat_, false);
+                    }
+                    else if (bulk)
+                    {
+                        sending_buffers_.emplace_back(build_header(0x1, bulk_messages_.front().size()));
+                        sending_buffers_.emplace_back(std::move(bulk_messages_.front()));
+                        bulk_messages_.pop_front();
+                    }
+                    else if (!close_frame_.empty())
+                    {
+                        sending_buffers_.emplace_back(std::exchange(close_frame_, {}));
+                    }
+                    else return;
+                    apply_write_priority(bulk ? bulk_priority_ : normal_priority_);
                     std::vector<asio::const_buffer> buffers;
                     buffers.reserve(sending_buffers_.size());
                     for (auto &s: sending_buffers_)
@@ -786,9 +845,8 @@ namespace crow // NOTE: Already documented in "crow/app.h"
                             if (!ec && !shared_this->close_connection_)
                             {
                                 shared_this->sending_buffers_.clear();
-                                if (!shared_this->write_buffers_.empty())
-                                    shared_this->do_write();
-                                if (shared_this->has_sent_close_)
+                                shared_this->do_write();
+                                if (shared_this->has_sent_close_ && shared_this->sending_buffers_.empty())
                                     shared_this->close_connection_ = true;
                             }
                             else
@@ -833,6 +891,7 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             void send_data_impl(SendMessageType* s)
             {
+                if (has_sent_close_ || close_connection_) return;
                 auto header = build_header(s->opcode, s->payload.size());
                 write_buffers_.emplace_back(std::move(header));
                 write_buffers_.emplace_back(std::move(s->payload));
@@ -874,6 +933,11 @@ namespace crow // NOTE: Already documented in "crow/app.h"
 
             std::vector<std::string> sending_buffers_;
             std::vector<std::string> write_buffers_;
+            std::deque<std::string> bulk_messages_;
+            std::string close_frame_;
+            int normal_priority_{-1};
+            int bulk_priority_{-1};
+            int active_priority_{-1};
             bool write_has_non_heartbeat_{false};
 
             std::array<char, 4096> buffer_;
